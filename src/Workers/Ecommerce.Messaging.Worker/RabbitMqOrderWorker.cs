@@ -20,6 +20,7 @@ public sealed class RabbitMqOrderWorker : BackgroundService
     private readonly RabbitMqOptions _rabbitMqOptions;
     private readonly WorkerOptions _workerOptions;
     private readonly IServiceScopeFactory _scopeFactory;
+    private readonly WorkerReadiness _readiness;
     private readonly ILogger<RabbitMqOrderWorker> _logger;
     private readonly SemaphoreSlim _channelGate = new(1, 1);
 
@@ -27,11 +28,13 @@ public sealed class RabbitMqOrderWorker : BackgroundService
         IOptions<RabbitMqOptions> rabbitMqOptions,
         IOptions<WorkerOptions> workerOptions,
         IServiceScopeFactory scopeFactory,
+        WorkerReadiness readiness,
         ILogger<RabbitMqOrderWorker> logger)
     {
         _rabbitMqOptions = rabbitMqOptions.Value;
         _workerOptions = workerOptions.Value;
         _scopeFactory = scopeFactory;
+        _readiness = readiness;
         _logger = logger;
     }
 
@@ -79,10 +82,18 @@ public sealed class RabbitMqOrderWorker : BackgroundService
         };
 
         channel.BasicConsume(_workerOptions.QueueName, autoAck: false, consumer);
+        _readiness.SetOrderConsumerConnected(true);
 
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var cancellationRegistration = stoppingToken.Register(() => completion.TrySetResult());
-        await completion.Task;
+        try
+        {
+            await completion.Task;
+        }
+        finally
+        {
+            _readiness.SetOrderConsumerConnected(false);
+        }
     }
 
     private async Task HandleDeliveryAsync(
@@ -92,6 +103,7 @@ public sealed class RabbitMqOrderWorker : BackgroundService
     {
         try
         {
+            using var activity = WorkerTelemetry.ActivitySource.StartActivity("process orders.created");
             var envelope = JsonSerializer.Deserialize<IntegrationEventEnvelope<OrderCreatedIntegrationEvent>>(
                 eventArgs.Body.Span,
                 SerializerOptions)

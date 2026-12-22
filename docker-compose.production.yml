@@ -4,8 +4,6 @@ services:
     container_name: ecommerce-postgres-production
     env_file:
       - .env.production
-    ports:
-      - "127.0.0.1:55432:5432"
     volumes:
       - postgres-production-data:/var/lib/postgresql/data
     healthcheck:
@@ -19,9 +17,6 @@ services:
     container_name: ecommerce-rabbitmq-production
     env_file:
       - .env.production
-    ports:
-      - "127.0.0.1:5672:5672"
-      - "127.0.0.1:15672:15672"
     volumes:
       - rabbitmq-production-data:/var/lib/rabbitmq
     healthcheck:
@@ -29,22 +24,6 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-
-  pgadmin:
-    image: dpage/pgadmin4:8
-    container_name: ecommerce-pgadmin-production
-    depends_on:
-      postgres:
-        condition: service_healthy
-      rabbitmq:
-        condition: service_healthy
-    env_file:
-      - .env.production
-    ports:
-      - "127.0.0.1:5051:80"
-    volumes:
-      - pgadmin-production-data:/var/lib/pgadmin
-    restart: unless-stopped
 
   api:
     build:
@@ -59,9 +38,16 @@ services:
     environment:
       ASPNETCORE_ENVIRONMENT: Production
       RabbitMq__HostName: rabbitmq
-      RabbitMq__UserName: ${RABBITMQ_DEFAULT_USER:-guest}
-      RabbitMq__Password: ${RABBITMQ_DEFAULT_PASS:-guest}
+      RabbitMq__UserName: ${RABBITMQ_DEFAULT_USER:?RABBITMQ_DEFAULT_USER is required}
+      RabbitMq__Password: ${RABBITMQ_DEFAULT_PASS:?RABBITMQ_DEFAULT_PASS is required}
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
 
   gateway:
     build:
@@ -69,12 +55,22 @@ services:
       dockerfile: Dockerfile.gateway
     container_name: ecommerce-gateway-production
     depends_on:
-      - api
+      api:
+        condition: service_healthy
+    env_file:
+      - .env.production
     environment:
       ASPNETCORE_ENVIRONMENT: Production
     ports:
       - "${GATEWAY_PORT:-8080}:8080"
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
 
   worker:
     build:
@@ -90,13 +86,19 @@ services:
       - .env.production
     environment:
       RabbitMq__HostName: rabbitmq
-      RabbitMq__UserName: ${RABBITMQ_DEFAULT_USER:-guest}
-      RabbitMq__Password: ${RABBITMQ_DEFAULT_PASS:-guest}
+      RabbitMq__UserName: ${RABBITMQ_DEFAULT_USER:?RABBITMQ_DEFAULT_USER is required}
+      RabbitMq__Password: ${RABBITMQ_DEFAULT_PASS:?RABBITMQ_DEFAULT_PASS is required}
       POSTGRES_HOST: postgres
       POSTGRES_PORT: 5432
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
 
 volumes:
   postgres-production-data:
-  pgadmin-production-data:
   rabbitmq-production-data:
