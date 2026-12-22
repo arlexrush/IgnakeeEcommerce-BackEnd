@@ -20,6 +20,7 @@ public sealed class RabbitMqBehaviorWorker : BackgroundService
     private readonly RabbitMqOptions _rabbitMqOptions;
     private readonly BehaviorWorkerOptions _workerOptions;
     private readonly IServiceScopeFactory _scopeFactory;
+    private readonly WorkerReadiness _readiness;
     private readonly ILogger<RabbitMqBehaviorWorker> _logger;
     private readonly SemaphoreSlim _channelGate = new(1, 1);
 
@@ -27,11 +28,13 @@ public sealed class RabbitMqBehaviorWorker : BackgroundService
         IOptions<RabbitMqOptions> rabbitMqOptions,
         IOptions<BehaviorWorkerOptions> workerOptions,
         IServiceScopeFactory scopeFactory,
+        WorkerReadiness readiness,
         ILogger<RabbitMqBehaviorWorker> logger)
     {
         _rabbitMqOptions = rabbitMqOptions.Value;
         _workerOptions = workerOptions.Value;
         _scopeFactory = scopeFactory;
+        _readiness = readiness;
         _logger = logger;
     }
 
@@ -75,16 +78,25 @@ public sealed class RabbitMqBehaviorWorker : BackgroundService
         var consumer = new AsyncEventingBasicConsumer(channel);
         consumer.Received += async (_, eventArgs) => await HandleDeliveryAsync(channel, eventArgs, stoppingToken);
         channel.BasicConsume(_workerOptions.QueueName, autoAck: false, consumer);
+        _readiness.SetBehaviorConsumerConnected(true);
 
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var cancellationRegistration = stoppingToken.Register(() => completion.TrySetResult());
-        await completion.Task;
+        try
+        {
+            await completion.Task;
+        }
+        finally
+        {
+            _readiness.SetBehaviorConsumerConnected(false);
+        }
     }
 
     private async Task HandleDeliveryAsync(IModel channel, BasicDeliverEventArgs eventArgs, CancellationToken stoppingToken)
     {
         try
         {
+            using var activity = WorkerTelemetry.ActivitySource.StartActivity("process behavior.recorded");
             var envelope = JsonSerializer.Deserialize<IntegrationEventEnvelope<BehaviorRecordedIntegrationEvent>>(eventArgs.Body.Span, SerializerOptions)
                 ?? throw new JsonException("The behavior event envelope is empty.");
 
