@@ -24,12 +24,12 @@ namespace Ecommerce.Application.Features.ShoppingCarts.Commands.DeleteItemShoppi
 
         public async Task<ShoppingCartVm> Handle(DeleteItemShoppingCartCommand request, CancellationToken cancellationToken)
         {
-            var itemToDelete = await _unitOfWork.Repository<ShoppingCartItem>().GetEntityAsync(x => x.Id == request.Id);
-            var shoppingCartId = itemToDelete.ShoppingCartMasterId;
+            var itemToDelete = await _unitOfWork.Repository<ShoppingCartItem>().GetEntityAsync(x => x.Id == request.Id && x.ShoppingCartMasterId == request.ShoppingCartId);
             if (itemToDelete == null)
             {
                 throw new Exception("Item don´t found");
             }
+            var shoppingCartId = itemToDelete.ShoppingCartMasterId;
             await _unitOfWork.Repository<ShoppingCartItem>().DeleteAsync(itemToDelete!);
 
             var itemsAfterDelete = await _unitOfWork.Repository<ShoppingCartItem>().GetAsync(x => x.ShoppingCartMasterId == shoppingCartId);

@@ -6,6 +6,7 @@ using Ecommerce.Application.Features.Taxes.Commands.DeleteTax;
 using Ecommerce.Application.Features.Taxes.Commands.UpdateTax;
 using Ecommerce.Application.Features.Taxes.Queries.GetTaxesByCountry;
 using Ecommerce.Application.Features.Taxes.Vms;
+using Ecommerce.Application.Models.Authorization;
 using MediatR;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -34,7 +35,7 @@ namespace Ecommerce.Api.Controllers
             return Ok(responseTaxes);
         }
 
-        [Authorize]
+        [Authorize(Roles = Role.ADMIN)]
         [HttpPost("createTax", Name = "CreateTax")]
         [ProducesResponseType(typeof(TaxVm), (int)HttpStatusCode.OK)]
         public async Task<ActionResult<TaxVm>> CreateAddress([FromForm] CreateTaxCommand request)
@@ -44,7 +45,7 @@ namespace Ecommerce.Api.Controllers
             return Ok(response);
         }
 
-        [Authorize]
+        [Authorize(Roles = Role.ADMIN)]
         [HttpPut("updateTax", Name = "UpdateTax")]
         [ProducesResponseType(typeof(TaxVm), (int)HttpStatusCode.OK)]
         public async Task<ActionResult<TaxVm>> UpdateTax([FromBody] UpdateTaxCommand request)
@@ -54,7 +55,7 @@ namespace Ecommerce.Api.Controllers
             return Ok(response);
         }
 
-        [Authorize]
+        [Authorize(Roles = Role.ADMIN)]
         [HttpDelete("deleteTax/{id}", Name = "DeleteTax")]
         [ProducesResponseType(typeof(TaxVm), (int)HttpStatusCode.OK)]
         public async Task<ActionResult<TaxVm>> DeleteTax(int id)

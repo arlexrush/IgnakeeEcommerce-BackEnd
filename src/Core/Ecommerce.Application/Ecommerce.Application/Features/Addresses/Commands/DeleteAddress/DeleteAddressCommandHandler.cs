@@ -1,4 +1,5 @@
 ﻿using AutoMapper;
+using Ecommerce.Application.Contracts.Identity;
 using Ecommerce.Application.Features.Addresses.Vms;
 using Ecommerce.Application.Persistence;
 using Ecommerce.Domain;
@@ -10,16 +11,18 @@ namespace Ecommerce.Application.Features.Addresses.Commands.DeleteAddress
     {
         private readonly IMapper _mapper;
         private readonly IUnitOfWork _unitOfWork;
+        private readonly IAuthService _authService;
 
-        public DeleteAddressCommandHandler(IMapper mapper, IUnitOfWork unitOfWork)
+        public DeleteAddressCommandHandler(IMapper mapper, IUnitOfWork unitOfWork, IAuthService authService)
         {
             _mapper = mapper;
             _unitOfWork = unitOfWork;
+            _authService = authService;
         }
 
         public async Task<ShippingAddressVm> Handle(DeleteAddressCommand request, CancellationToken cancellationToken)
         {
-            var addressToDelete = await _unitOfWork.Repository<Address>().GetEntityAsync(x => x.Id == request.Id);
+            var addressToDelete = await _unitOfWork.Repository<Address>().GetEntityAsync(x => x.Id == request.Id && x.UserName == _authService.GetSessionUser());
             if (addressToDelete == null)
             {
                 throw new Exception("Item don´t found");

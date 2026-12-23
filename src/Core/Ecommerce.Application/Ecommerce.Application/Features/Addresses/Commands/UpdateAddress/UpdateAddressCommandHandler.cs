@@ -24,9 +24,8 @@ namespace Ecommerce.Application.Features.Addresses.Commands.UpdateAddress
         {
             //var addressRecord = await _unitOfWork!.Repository<Address>().GetEntityAsync(x => x.UserName == _authService!.GetSessionUser(), null, false);
             var addressTarget = await _unitOfWork!.Repository<Address>().GetByIdAsync(request.Id);
-            if (addressTarget is not null)
+            if (addressTarget is not null && addressTarget.UserName == _authService!.GetSessionUser())
             {
-                addressTarget!.UserName = _authService!.GetSessionUser();
                 addressTarget.City = request.City;
                 addressTarget.Region = request.Region;
                 addressTarget.PostalCode = request.PostalCode;

@@ -36,13 +36,14 @@ namespace Ecommerce.Application.Features.Orders.Queries.GetOrderById
 
             try
             {
-                order = await _unitOfWork!.Repository<Order>().GetEntityAsync(o => o.Id == request.OrderId, includes, false);
+                order = await _unitOfWork!.Repository<Order>().GetEntityAsync(o => o.Id == request.OrderId && (request.IsAdmin || o.BuyerUserName == request.UserName), includes, false);
             }
             catch (Exception ex)
             {
                 var errorMessage = ex.Message;
             }
 
+            if (order is null) throw new KeyNotFoundException("Order not found.");
             var response = _mapper!.Map<OrderVm>(order);
 
             return response;
