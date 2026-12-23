@@ -56,11 +56,11 @@ namespace Ecommerce.Api.Controllers
         }
 
         [AllowAnonymous]
-        [HttpDelete("deleteItem/{id}", Name = "deleteItemShoppingCart")]
+        [HttpDelete("deleteItem/{cartId}/{id}", Name = "deleteItemShoppingCart")]
         [ProducesResponseType(typeof(ShoppingCartVm), (int)HttpStatusCode.OK)]
-        public async Task<ActionResult<ShoppingCartVm>> deleteItemShoppingCart(int id)
+        public async Task<ActionResult<ShoppingCartVm>> deleteItemShoppingCart(Guid cartId, int id)
         {
-            DeleteItemShoppingCartCommand request = new DeleteItemShoppingCartCommand() { Id = id };
+            DeleteItemShoppingCartCommand request = new DeleteItemShoppingCartCommand() { Id = id, ShoppingCartId = cartId };
             var response = await _mediator!.Send(request);
             return response;
         }

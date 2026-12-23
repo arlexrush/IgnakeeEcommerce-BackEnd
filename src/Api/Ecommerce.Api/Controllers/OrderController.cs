@@ -56,12 +56,12 @@ namespace Ecommerce.Api.Controllers
             return response;
         }
 
-        [AllowAnonymous]
+        [Authorize]
         [HttpGet("getOrderById/{id}", Name = "GetOrderById")]
         [ProducesResponseType(typeof(OrderVm), (int)HttpStatusCode.OK)]
         public async Task<ActionResult<OrderVm>> GetOrderById(int id)
         {
-            var request = new GetOrderByIdQuery(id);
+            var request = new GetOrderByIdQuery(id) { UserName = _authService.GetSessionUser(), IsAdmin = User.IsInRole(Role.ADMIN) };
             var response = await _mediator.Send(request);
             return response;
         }
