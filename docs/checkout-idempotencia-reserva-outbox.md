@@ -50,6 +50,6 @@
 
 ## Decisiones que aprueba el propietario
 
-- TTL de reserva e idempotencia.
+- TTL de reserva: 20 minutos (decidido por Arlex el 2026-12-23); idempotencia: 24 horas.
 - Ventana de compatibilidad sin cabecera.
 - Si el pedido Pending previo se sustituye o se reutiliza con la misma clave.
