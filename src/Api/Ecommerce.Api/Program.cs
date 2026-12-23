@@ -1,4 +1,6 @@
 using Ecommerce.Api.Middlewares;
+using Ecommerce.Api.HealthChecks;
+using Ecommerce.Api.AiOrchestration;
 using Ecommerce.Application;
 using Ecommerce.Application.Contracts.Infrastructure;
 using Ecommerce.Application.Features.Products.Queries.GetProductList;
@@ -20,13 +22,56 @@ using Microsoft.Identity.Web;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.AspNetCore.WebUtilities;
 using ModelContextProtocol.Server;
+using OpenTelemetry.Logs;
+using OpenTelemetry.Metrics;
+using OpenTelemetry.Resources;
+using OpenTelemetry.Trace;
 using System.Net;
+using System.Diagnostics;
 using System.IdentityModel.Tokens.Jwt;
 using System.Text;
 using System.Text.Json.Serialization;
 
 var builder = WebApplication.CreateBuilder(args);
 LoadDotEnv(builder.Configuration, builder.Environment.ContentRootPath);
+
+const string serviceName = "ecommerce-api";
+var otlpEndpoint = Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_ENDPOINT");
+var resourceBuilder = ResourceBuilder.CreateDefault().AddService(serviceName);
+
+builder.Logging.ClearProviders();
+builder.Logging.AddJsonConsole(options => options.IncludeScopes = true);
+builder.Logging.Configure(options => options.ActivityTrackingOptions =
+    ActivityTrackingOptions.SpanId |
+    ActivityTrackingOptions.TraceId |
+    ActivityTrackingOptions.ParentId);
+
+if (!string.IsNullOrWhiteSpace(otlpEndpoint))
+{
+    builder.Logging.AddOpenTelemetry(options =>
+    {
+        options.SetResourceBuilder(resourceBuilder);
+        options.IncludeFormattedMessage = true;
+        options.IncludeScopes = true;
+        options.AddOtlpExporter();
+    });
+}
+
+var telemetry = builder.Services.AddOpenTelemetry()
+    .ConfigureResource(resource => resource.AddService(serviceName))
+    .WithMetrics(metrics => metrics
+        .AddAspNetCoreInstrumentation()
+        .AddHttpClientInstrumentation()
+        .AddMeter("Microsoft.AspNetCore.Hosting", "Microsoft.AspNetCore.Server.Kestrel", "System.Net.Http"))
+    .WithTracing(tracing => tracing
+        .AddAspNetCoreInstrumentation()
+        .AddHttpClientInstrumentation());
+
+if (!string.IsNullOrWhiteSpace(otlpEndpoint))
+{
+    telemetry.WithMetrics(metrics => metrics.AddOtlpExporter());
+    telemetry.WithTracing(tracing => tracing.AddOtlpExporter());
+}
 
 builder.Services.AddInfrastructureService(builder.Configuration);
 builder.Services.AddApplicationService(builder.Configuration);
@@ -41,8 +86,18 @@ builder.Services.AddDbContext<EcommerceDbContext>(options =>
     options.UseNpgsql(connectionString, b => b.MigrationsAssembly(typeof(EcommerceDbContext).Assembly.FullName));
 });
 
+builder.Services.AddHealthChecks()
+    .AddCheck<PostgresHealthCheck>("postgresql", tags: ["ready"]);
+
 // Add services to CQRS implementation by Mediatr lybrary
 builder.Services.AddMediatR(c => c.RegisterServicesFromAssembly(typeof(GetProductListQueryHandler).Assembly));
+
+builder.Services.Configure<AiOrchestrationOptions>(builder.Configuration.GetSection(AiOrchestrationOptions.SectionName));
+builder.Services.AddScoped<EcommerceAiTools>();
+builder.Services.AddScoped<EcommerceAiPageContextProvider>();
+builder.Services.AddScoped<AiAssistantUserProfileProvider>();
+builder.Services.AddScoped<AiAssistantBehaviorProfileProvider>();
+builder.Services.AddScoped<IAiAssistant, FoundryAiAssistant>();
 
 builder.Services.AddMcpServer()
     .WithHttpTransport()
@@ -63,7 +118,11 @@ builder.Services.AddControllers(opt =>
     // Sevice to Authorize
     opt.Filters.Add(new AuthorizeFilter(policy));
 
-}).AddJsonOptions(x => x.JsonSerializerOptions.ReferenceHandler = ReferenceHandler.IgnoreCycles);
+}).AddJsonOptions(options =>
+{
+    options.JsonSerializerOptions.ReferenceHandler = ReferenceHandler.IgnoreCycles;
+    options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter());
+});
 
 builder.Services.AddAuthorization(options =>
 {
@@ -212,6 +271,15 @@ app.UseAuthentication();
 app.UseAuthorization();
 
 app.UseCors("CorsPolicy");
+
+app.MapHealthChecks("/health/live", new Microsoft.AspNetCore.Diagnostics.HealthChecks.HealthCheckOptions
+{
+    Predicate = _ => false,
+}).AllowAnonymous();
+app.MapHealthChecks("/health/ready", new Microsoft.AspNetCore.Diagnostics.HealthChecks.HealthCheckOptions
+{
+    Predicate = check => check.Tags.Contains("ready"),
+}).AllowAnonymous();
 
 app.MapMcp("/api/mcp").RequireAuthorization();
 app.MapControllers();
