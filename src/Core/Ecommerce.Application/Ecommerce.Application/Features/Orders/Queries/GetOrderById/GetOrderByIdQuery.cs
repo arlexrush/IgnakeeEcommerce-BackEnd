@@ -11,6 +11,8 @@ namespace Ecommerce.Application.Features.Orders.Queries.GetOrderById
     public class GetOrderByIdQuery : IRequest<OrderVm>
     {
         public int OrderId { get; set; }
+        public string? UserName { get; set; }
+        public bool IsAdmin { get; set; }
 
         public GetOrderByIdQuery(int orderId)
         {

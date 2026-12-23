@@ -11,5 +11,6 @@ namespace Ecommerce.Application.Features.ShoppingCarts.Commands.DeleteItemShoppi
     public class DeleteItemShoppingCartCommand : IRequest<ShoppingCartVm>
     {
         public int Id { get; set; }
+        public Guid ShoppingCartId { get; set; }
     }
 }
