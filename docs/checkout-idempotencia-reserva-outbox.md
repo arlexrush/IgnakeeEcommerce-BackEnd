@@ -52,4 +52,4 @@
 
 - TTL de reserva: 20 minutos (decidido por Arlex el 2026-12-23); idempotencia: 24 horas.
 - Ventana de compatibilidad sin cabecera.
-- Si el pedido Pending previo se sustituye o se reutiliza con la misma clave.
+- Pedido Pending previo: se reutiliza, no se borra ni se sustituye (decidido por Arlex el 2026-12-23); su reserva se renueva a 20 minutos al reanudar el pago.
