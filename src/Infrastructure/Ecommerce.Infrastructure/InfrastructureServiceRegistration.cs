@@ -10,6 +10,7 @@ using Ecommerce.Application.Models.Shipping.Seur;
 using Ecommerce.Application.Models.Token;
 using Ecommerce.Application.Persistence;
 using Ecommerce.Domain.Contracts;
+using Ecommerce.Infrastructure.Checkout;
 using Ecommerce.Infrastructure.MessageImplementation;
 using Ecommerce.Infrastructure.Messaging;
 using Ecommerce.Infrastructure.ProductTaxes;
@@ -54,6 +55,9 @@ namespace Ecommerce.Infrastructure
             services.AddTransient<PaymentIntentService>();
             services.Configure<RabbitMqOptions>(configuration.GetSection(RabbitMqOptions.SectionName));
             services.AddSingleton<IIntegrationEventPublisher, RabbitMqIntegrationEventPublisher>();
+            services.AddScoped<ICheckoutStore, CheckoutStore>();
+            services.AddScoped<OutboxDispatcher>();
+            services.AddHostedService<CheckoutMaintenanceService>();
             services.AddHttpContextAccessor();
 
 

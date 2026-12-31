@@ -41,8 +41,14 @@ namespace Ecommerce.Api.Controllers
         [Authorize]
         [HttpPost(Name = "CreateOrder")]
         [ProducesResponseType(typeof(OrderVm), (int)HttpStatusCode.OK)]
-        public async Task<ActionResult<OrderVm>> CreateOrder([FromBody] CreateOrderCommand request)
+        [ProducesResponseType((int)HttpStatusCode.Conflict)]
+        public async Task<ActionResult<OrderVm>> CreateOrder(
+            [FromBody] CreateOrderCommand request,
+            [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey)
         {
+            // Cabecera obligatoria por contrato; sin ella el handler aplica la
+            // ventana de compatibilidad (clave derivada + aviso) del diseño Fase 1.
+            request.IdempotencyKey = idempotencyKey;
             var response = await _mediator.Send(request);
             return response;
         }

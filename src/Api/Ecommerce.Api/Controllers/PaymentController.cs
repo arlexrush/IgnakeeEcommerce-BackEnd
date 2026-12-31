@@ -13,15 +13,18 @@ namespace Ecommerce.Api.Controllers;
 public class PaymentController : ControllerBase
 {
     private readonly IUnitOfWork _unitOfWork;
+    private readonly ICheckoutStore _checkoutStore;
     private readonly string _webhookSecret;
     private readonly ILogger<PaymentController> _logger;
 
     public PaymentController(
         IUnitOfWork unitOfWork,
+        ICheckoutStore checkoutStore,
         IOptions<Ecommerce.Application.Models.Payment.StripeSettings> stripeSettings,
         ILogger<PaymentController> logger)
     {
         _unitOfWork = unitOfWork;
+        _checkoutStore = checkoutStore;
         _webhookSecret = stripeSettings.Value.WebhookSecret
             ?? throw new InvalidOperationException("StripeSettings:WebhookSecret is required.");
         _logger = logger;
@@ -70,6 +73,7 @@ public class PaymentController : ControllerBase
             return Ok();
         }
 
+        var previousPaymentStatus = order.PaymentStatus;
         switch (stripeEvent.Type)
         {
             case "payment_intent.processing":
@@ -96,6 +100,20 @@ public class PaymentController : ControllerBase
 
         _unitOfWork.Repository<Order>().UpdateEntity(order);
         await _unitOfWork.Complete();
+
+        // Reserva de stock: pago confirmado la convierte en descuento
+        // definitivo; pago fallido la libera. Solo en la transición, para
+        // que un webhook repetido no devuelva stock dos veces.
+        if (previousPaymentStatus is not PaymentStatus.Succeeded
+            && order.PaymentStatus is PaymentStatus.Succeeded)
+        {
+            await _checkoutStore.ConvertReservationsAsync(order.Id!.Value, cancellationToken);
+        }
+        else if (previousPaymentStatus is not PaymentStatus.Failed
+            && order.PaymentStatus is PaymentStatus.Failed)
+        {
+            await _checkoutStore.ReleaseReservationsAsync(order.Id!.Value, cancellationToken);
+        }
         return Ok();
     }
 }

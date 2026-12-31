@@ -2,7 +2,7 @@
 
 | Campo | Valor |
 |---|---|
-| Estado | Propuesta para aprobación; sin código hasta aprobar migración y semántica |
+| Estado | Diseño aprobado e implementado en rama feat/checkout-idempotencia-reserva-outbox (PR contra develop); build/tests NOT_RUN en el entorno del agente, verificar en CI/revisión |
 | INES | 0.7.0-review; perfiles baseline, dotnet, web-api, data, messaging, delivery |
 | Contrato | ECOM-REQ-ERR y ECOM-REQ-AVAIL de los contratos Fase 1 aprobados 2026-12-23 |
 | Línea base | develop a2835e6 (PR #28 fusionado) |
@@ -53,3 +53,12 @@
 - TTL de reserva: 20 minutos (decidido por Arlex el 2026-12-23); idempotencia: 24 horas.
 - Ventana de compatibilidad sin cabecera.
 - Pedido Pending previo: se reutiliza, no se borra ni se sustituye (decidido por Arlex el 2026-12-23); su reserva se renueva a 20 minutos al reanudar el pago.
+
+## Implementación (2026-12-31)
+
+- Puerto `ICheckoutStore` en Application; DbContext solo en Infrastructure (`CheckoutStore`, `OutboxDispatcher`, `CheckoutMaintenanceService`).
+- Reclamo de idempotencia con índice único (comprador, clave); replay devuelve el pedido y reanuda el intent si faltaba; payload distinto o intento en curso: 409. Intento fallido: misma clave puede reintentar. Retención 24 h con limpieza programada.
+- Reserva: descuento condicional atómico por línea dentro de la transacción del pedido; reutilizar el Pending libera su reserva anterior y renueva a 20 min sin doble descuento ni segundo evento. Expiración devuelve stock; pago confirmado convierte; pago fallido libera (solo en la transición del webhook).
+- Outbox: `OrderCreated` en la misma transacción que el pedido nuevo; dispatcher publica con MessageId estable entre reintentos y marca publicado solo tras confirmación. El payload lleva `PaymentIntentId` nulo si el intent aún no existe (el intent se crea tras persistir, con clave de idempotencia en Stripe).
+- Ventana de compatibilidad: sin cabecera se deriva clave de comprador+carrito y se registra aviso; retirar la ventana exige decisión y aviso a clientes, después 400.
+- Núcleo común para ecommerce puro, Kynakee y RyanEat, sin lógica por contexto ni por superficie: los mismos contratos sirven a agente embebido, web y móvil responsive; cada implementación tendrá su propio frontend Blazor (directiva 2026-12-31, documento maestro v0.4 §8.6).
