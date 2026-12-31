@@ -1,5 +1,6 @@
 ﻿using Ecommerce.Domain;
 using Ecommerce.Domain.Commons;
+using Ecommerce.Infrastructure.Checkout;
 using Ecommerce.Infrastructure.Messaging;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
@@ -155,6 +156,34 @@ namespace Ecommerce.Infrastructure.Persistence
                 entity.Property(behaviorEvent => behaviorEvent.ProductPrice).HasPrecision(20, 2);
                 entity.HasIndex(behaviorEvent => new { behaviorEvent.UserId, behaviorEvent.OccurredOnUtc });
             });
+            builder.Entity<IdempotencyRecord>(entity =>
+            {
+                entity.HasKey(record => record.Id);
+                entity.Property(record => record.BuyerUserName).HasMaxLength(256).IsRequired();
+                entity.Property(record => record.Key).HasMaxLength(200).IsRequired();
+                entity.Property(record => record.PayloadHash).HasMaxLength(64).IsRequired();
+                entity.Property(record => record.Status).HasConversion<string>().HasMaxLength(20).IsRequired();
+                entity.HasIndex(record => new { record.BuyerUserName, record.Key }).IsUnique();
+                entity.HasIndex(record => record.ExpiresAtUtc);
+            });
+
+            builder.Entity<StockReservation>(entity =>
+            {
+                entity.HasKey(reservation => reservation.Id);
+                entity.Property(reservation => reservation.Status).HasConversion<string>().HasMaxLength(20).IsRequired();
+                entity.HasIndex(reservation => new { reservation.OrderId, reservation.Status });
+                entity.HasIndex(reservation => new { reservation.Status, reservation.ExpiresAtUtc });
+            });
+
+            builder.Entity<OutboxMessage>(entity =>
+            {
+                entity.HasKey(message => message.Id);
+                entity.Property(message => message.EventType).HasMaxLength(200).IsRequired();
+                entity.Property(message => message.RoutingKey).HasMaxLength(200).IsRequired();
+                entity.Property(message => message.Payload).IsRequired();
+                entity.Property(message => message.LastError).HasMaxLength(2000);
+                entity.HasIndex(message => new { message.PublishedAtUtc, message.CreatedAtUtc });
+            });
         }
         public DbSet<Product>? Products { get; set; }
         public DbSet<Address>? Addresses { get; set; }
@@ -177,6 +206,9 @@ namespace Ecommerce.Infrastructure.Persistence
         public DbSet<ProcessedBehaviorMessage> ProcessedBehaviorMessages => Set<ProcessedBehaviorMessage>();
         public DbSet<BehaviorProfile> BehaviorProfiles => Set<BehaviorProfile>();
         public DbSet<BehaviorEvent> BehaviorEvents => Set<BehaviorEvent>();
+        public DbSet<IdempotencyRecord> IdempotencyRecords => Set<IdempotencyRecord>();
+        public DbSet<StockReservation> StockReservations => Set<StockReservation>();
+        public DbSet<OutboxMessage> OutboxMessages => Set<OutboxMessage>();
 
 
 

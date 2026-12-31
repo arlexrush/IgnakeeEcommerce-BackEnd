@@ -1,6 +1,7 @@
 ﻿using AutoMapper;
 using Ecommerce.Application.Contracts.Identity;
 using Ecommerce.Application.Contracts.Infrastructure;
+using Ecommerce.Application.Exceptions;
 using Ecommerce.Application.Features.Orders.Vms;
 using Ecommerce.Application.Models.Payment;
 using Ecommerce.Application.Models.Messaging;
@@ -16,6 +17,7 @@ using Microsoft.Extensions.Logging;
 using Stripe;
 using System.Diagnostics;
 using System.Linq.Expressions;
+using System.Text.Json;
 using Address = Ecommerce.Domain.Address;
 using Product = Ecommerce.Domain.Product;
 
@@ -31,7 +33,7 @@ namespace Ecommerce.Application.Features.Orders.Commands.CreateOrder
         private readonly ICorreosService? _correosService;
         private readonly UserManager<User>? _userManager;
         private readonly StripeSettings? _stripeSettings;
-        private readonly IIntegrationEventPublisher _integrationEventPublisher;
+        private readonly ICheckoutStore _checkoutStore;
         private readonly ILogger<CreateOrderCommandHandler> _logger;
 
         public CreateOrderCommandHandler(IUnitOfWork? unitOfWork,
@@ -42,7 +44,7 @@ namespace Ecommerce.Application.Features.Orders.Commands.CreateOrder
                                         UserManager<User>? userManager,
                                         ITaxService? taxService,
                                          IOptions<StripeSettings>? stripeSettings,
-                                         IIntegrationEventPublisher integrationEventPublisher,
+                                         ICheckoutStore checkoutStore,
                                          ILogger<CreateOrderCommandHandler> logger)
         {
             _unitOfWork = unitOfWork;
@@ -53,29 +55,106 @@ namespace Ecommerce.Application.Features.Orders.Commands.CreateOrder
             _stripeSettings = stripeSettings!.Value;
             _taxService = taxService;
             _shippingManagementService = shippingManagementService;
-            _integrationEventPublisher = integrationEventPublisher ?? throw new ArgumentNullException(nameof(integrationEventPublisher));
+            _checkoutStore = checkoutStore ?? throw new ArgumentNullException(nameof(checkoutStore));
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         }
 
         public async Task<OrderVm> Handle(CreateOrderCommand request, CancellationToken cancellationToken)
         {
-            var orderPending = await _unitOfWork!.Repository<Order>().GetEntityAsync(x => x.BuyerUserName == _authService!.GetSessionUser() && x.orderStatus == OrderStatus.Pending,
-                                                                                        null,
-                                                                                        false
-                                                                                    );
+            var buyerUserName = _authService!.GetSessionUser();
+            var nowUtc = DateTimeOffset.UtcNow;
 
-            if (orderPending is not null)
+            // Idempotencia (ECOM-REQ-ERR): clave por intento de compra.
+            // Ventana de compatibilidad: sin cabecera se deriva de comprador+carrito y se avisa.
+            var idempotencyKey = request.IdempotencyKey;
+            if (!CheckoutIdempotency.IsValidKey(idempotencyKey))
             {
-                try
-                {
-                    await _unitOfWork.Repository<Order>().DeleteAsync(orderPending);
-                }
-                catch (Exception)
-                {
-                    throw;
-                }
-
+                idempotencyKey = CheckoutIdempotency.DeriveCompatibilityKey(buyerUserName, request.ShoppingCartId);
+                _logger.LogWarning(
+                    "CreateOrder without Idempotency-Key header for buyer {BuyerUserName}; compatibility key derived. Clients must send Idempotency-Key.",
+                    buyerUserName);
             }
+
+            var payloadHash = CheckoutIdempotency.ComputePayloadHash(request.ShoppingCartId, request.AddressVm);
+            var claim = await _checkoutStore.ClaimAsync(buyerUserName, idempotencyKey!, payloadHash, nowUtc, cancellationToken);
+
+            switch (claim.Status)
+            {
+                case IdempotencyClaimStatus.PayloadConflict:
+                    throw new CheckoutConflictException("Idempotency-Key was already used with a different payload.");
+                case IdempotencyClaimStatus.InProgress:
+                    throw new CheckoutConflictException("A checkout with this Idempotency-Key is still in progress; retry shortly.");
+                case IdempotencyClaimStatus.Replay:
+                    var existingOrder = await _checkoutStore.GetOrderAsync(claim.OrderId!.Value, cancellationToken)
+                        ?? throw new CheckoutConflictException("Idempotency-Key points to a missing order.");
+                    // Si el intento anterior cayó tras persistir y antes del intent, se reanuda aquí.
+                    await EnsurePaymentIntentAsync(existingOrder, buyerUserName, idempotencyKey!, updateAmount: false, cancellationToken);
+                    return _mapper!.Map<OrderVm>(existingOrder);
+            }
+
+            try
+            {
+                return await HandleClaimedAsync(request, buyerUserName, idempotencyKey!, nowUtc, cancellationToken);
+            }
+            catch (Exception)
+            {
+                await _checkoutStore.MarkFailedAsync(buyerUserName, idempotencyKey!, cancellationToken);
+                throw;
+            }
+        }
+
+        private async Task EnsurePaymentIntentAsync(
+            Order order, string buyerUserName, string idempotencyKey, bool updateAmount, CancellationToken cancellationToken)
+        {
+            var service = new PaymentIntentService();
+            if (String.IsNullOrEmpty(order.PaymentIntentId))
+            {
+                var countryNamePayment = order.OrderAddress?.Country;
+                Country countryPayment = await _unitOfWork!.Repository<Country>()
+                    .GetEntityAsync(x => x.Name!.Equals(countryNamePayment), null, false);
+                var options = new PaymentIntentCreateOptions()
+                {
+                    Amount = checked((long)Math.Round((order.Total ?? 0m) * 100m, MidpointRounding.ToEven)),
+                    Currency = countryPayment?.Currency == null ? "usd" : countryPayment.Currency,
+                    PaymentMethodTypes = new List<string>() { "card" },
+                    Metadata = new Dictionary<string, string> { ["order_id"] = order.Id!.Value.ToString() },
+                };
+                // Idempotencia también en Stripe: un reintento no crea un segundo intent.
+                var requestOptions = new RequestOptions { IdempotencyKey = $"{buyerUserName}:{idempotencyKey}" };
+                var intent = await service.CreateAsync(options, requestOptions, cancellationToken);
+                await _checkoutStore.SavePaymentIntentAsync(
+                    order.Id!.Value, intent.Id, intent.ClientSecret, _stripeSettings!.Publishablekey, cancellationToken);
+                order.SetPaymentDetails(intent.Id, intent.ClientSecret, _stripeSettings.Publishablekey);
+            }
+            else if (updateAmount)
+            {
+                var options = new PaymentIntentUpdateOptions()
+                {
+                    Amount = checked((long)Math.Round((order.Total ?? 0m) * 100m, MidpointRounding.ToEven)),
+                };
+                await service.UpdateAsync(order.PaymentIntentId, options, null, cancellationToken);
+            }
+        }
+
+        private async Task<OrderVm> HandleClaimedAsync(
+            CreateOrderCommand request, string buyerUserName, string idempotencyKey,
+            DateTimeOffset nowUtc, CancellationToken cancellationToken)
+        {
+
+            // Pedido Pending previo: se reutiliza, no se borra ni se sustituye
+            // (decisión del propietario, 2026-12-23). Su reserva se renueva a
+            // 20 minutos al persistir el checkout reclamado.
+            var pendingIncludes = new List<Expression<Func<Order, object>>>
+            {
+                x => x.OrderItems!,
+                x => x.OrderAddress!,
+                x => x.ParTaxItems!
+            };
+            var orderPending = await _unitOfWork!.Repository<Order>().GetEntityAsync(
+                x => x.BuyerUserName == buyerUserName && x.orderStatus == OrderStatus.Pending,
+                pendingIncludes,
+                false);
+            var isNewOrder = orderPending is null;
 
             var includes = new List<Expression<Func<ShoppingCart, object>>>();
             includes.Add(x => x.ShoppingCartItems!.OrderBy(x => x.ProductName));
@@ -110,13 +189,13 @@ namespace Ecommerce.Application.Features.Orders.Commands.CreateOrder
             OrderAddress orderAddress = new OrderAddress()
             {
                 UserName = user.UserName,
-                City = request.AddressVm!.City ?? address.City,
-                Country = request.AddressVm.Country ?? address.Country,
+                City = request.AddressVm?.City ?? address?.City,
+                Country = request.AddressVm?.Country ?? address?.Country,
                 CreatedBy = _authService.GetSessionUser(),
                 CreatedDate = DateTime.UtcNow,
-                PostalCode = request.AddressVm.PostalCode ?? address.PostalCode,
-                Region = request.AddressVm.Region ?? address.Region,
-                UserAddress = request.AddressVm.Address ?? address.UserAddress
+                PostalCode = request.AddressVm?.PostalCode ?? address?.PostalCode,
+                Region = request.AddressVm?.Region ?? address?.Region,
+                UserAddress = request.AddressVm?.Address ?? address?.UserAddress
             };
 
 
@@ -299,35 +378,46 @@ namespace Ecommerce.Application.Features.Orders.Commands.CreateOrder
                 }
             }
 
-            // Creating Order to store to BBDD
-
-            var order = new Order()
+            // Pedido nuevo o Pending reutilizado con precios/items actualizados.
+            Order order;
+            if (isNewOrder)
             {
-                BuyerName = buyerName,
-                BuyerUserName = user.UserName,
-                OrderAddress = orderAddress,
-                ParTaxItems = taxSubTotals,
-                WeightOrder = pesoGraims,
-            };
+                order = new Order()
+                {
+                    BuyerName = buyerName,
+                    BuyerUserName = user.UserName,
+                    OrderAddress = orderAddress,
+                    ParTaxItems = taxSubTotals,
+                    WeightOrder = pesoGraims,
+                };
+            }
+            else
+            {
+                order = orderPending!;
+                order.BuyerName = buyerName;
+                if (order.OrderAddress is null)
+                {
+                    order.OrderAddress = orderAddress;
+                }
+                else
+                {
+                    order.OrderAddress.UserName = orderAddress.UserName;
+                    order.OrderAddress.City = orderAddress.City;
+                    order.OrderAddress.Country = orderAddress.Country;
+                    order.OrderAddress.PostalCode = orderAddress.PostalCode;
+                    order.OrderAddress.Region = orderAddress.Region;
+                    order.OrderAddress.UserAddress = orderAddress.UserAddress;
+                }
+                order.ParTaxItems = taxSubTotals;
+                order.WeightOrder = pesoGraims;
+            }
             order.ApplyPricing(subTotal, taxes, shipping);
             order.SetShippingDetails(tarifaShipping.OperatorName, shipping, pesoGraims);
 
-            try
-            {
-                await _unitOfWork.Repository<Order>().AddAsync(order);
-                await _unitOfWork.Complete();
-            }
-            catch (Exception)
-            {
-                throw;
-            }
-
-            //Mapping items fron ShoppingCart to Order
-
             var items = new List<OrderItem>();
-            foreach (var shoppingElement in shoppingCart.ShoppingCartItems)
+            foreach (var shoppingElement in shoppingCart.ShoppingCartItems!)
             {
-                var orderItem = new OrderItem()
+                items.Add(new OrderItem()
                 {
                     productName = shoppingElement.ProductName,
                     ProductId = shoppingElement.ProductId,
@@ -335,94 +425,45 @@ namespace Ecommerce.Application.Features.Orders.Commands.CreateOrder
                     Price = shoppingElement.Price,
                     Quantity = shoppingElement.Quantity,
                     OrderId = order.Id ?? 0,
-                    //Id = shoppingElement.Id,
-                };
-                order.AddItem(orderItem);
-                items.Add(orderItem);
+                });
             }
 
-            // Storing Shipping Operator 
-
-            var newShoppingOperator = _mapper!.Map<ShippingOperator>(tarifaShipping);
-            newShoppingOperator.OperatorStatus = true;
-            newShoppingOperator.OrderId = order.Id;
-            newShoppingOperator.CountryName = order.OrderAddress.Country;
-
-            try
+            ShippingOperator? newShoppingOperator = null;
+            if (isNewOrder)
             {
-                await _unitOfWork.Repository<ShippingOperator>().AddAsync(newShoppingOperator);
-            }
-            catch (Exception ex)
-            {
-                Debug.Print("Exception when query ShippingOperator Table: " + ex.Message);
-                Debug.Print(ex.StackTrace);
-                throw;
+                newShoppingOperator = _mapper!.Map<ShippingOperator>(tarifaShipping);
+                newShoppingOperator.OperatorStatus = true;
+                newShoppingOperator.CountryName = order.OrderAddress!.Country;
             }
 
+            // Una sola transacción: reserva atómica de stock (20 min) + pedido +
+            // items + outbox OrderCreated + cierre de idempotencia. Si una línea
+            // no tiene stock, rollback completo sin descuento parcial.
+            await _checkoutStore.PersistCheckoutAsync(new CheckoutPersistRequest(
+                BuyerUserName: buyerUserName,
+                IdempotencyKey: idempotencyKey,
+                Order: order,
+                Items: items,
+                ShippingOperator: newShoppingOperator,
+                IsNewOrder: isNewOrder,
+                NowUtc: nowUtc,
+                OutboxEventType: "orders.created",
+                OutboxRoutingKey: "orders.created",
+                OutboxContractVersion: 1,
+                OutboxPayloadFactory: orderId => JsonSerializer.Serialize(
+                    new OrderCreatedIntegrationEvent(
+                        orderId,
+                        order.BuyerUserName!,
+                        order.Total ?? 0m,
+                        order.orderStatus.ToString(),
+                        order.PaymentIntentId,
+                        items.Select(item => new OrderCreatedItem(item.ProductId, item.productName, item.Price ?? 0m, item.Quantity)).ToArray()),
+                    new JsonSerializerOptions(JsonSerializerDefaults.Web))),
+                cancellationToken);
 
-            _unitOfWork.Repository<OrderItem>().AddRange(items);
-            var result = await _unitOfWork.Complete();
-            if (result <= 0)
-            {
-                throw new Exception("There is an error into Create Order Operation");
-            }
-
-            //Payment
-
-            var service = new PaymentIntentService();
-            PaymentIntent intent;
-            var countryNamePayment = orderAddress.Country;
-            Country countryPayment = await _unitOfWork.Repository<Country>().GetEntityAsync(x => x.Name!.Equals(countryNamePayment), null, false);
-            if (String.IsNullOrEmpty(order.PaymentIntentId))
-            {
-                var options = new PaymentIntentCreateOptions()
-                {
-                    Amount = checked((long)Math.Round((order.Total ?? 0m) * 100m, MidpointRounding.ToEven)),
-                    Currency = countryPayment.Currency == null ? "usd" : countryPayment.Currency,
-                    PaymentMethodTypes = new List<string>() { "card" },
-                    Metadata = new Dictionary<string, string> { ["order_id"] = order.Id!.Value.ToString() },
-                };
-                intent = await service.CreateAsync(options);
-                order.PaymentIntentId = intent.Id;
-                order.ClientSecret = intent.ClientSecret;
-                order.StripeApiKey = _stripeSettings.Publishablekey;
-            }
-            else
-            {
-                var options = new PaymentIntentUpdateOptions()
-                {
-                    Amount = checked((long)Math.Round((order.Total ?? 0m) * 100m, MidpointRounding.ToEven)),
-                };
-                await service.UpdateAsync(order.PaymentIntentId, options);
-            }
-
-            _unitOfWork.Repository<Order>().UpdateEntity(order);
-            var orderResult = await _unitOfWork.Complete();
-            if (orderResult <= 0)
-            {
-                throw new Exception("Error while to creating strype intent of payment");
-            }
-
-            try
-            {
-                var integrationEvent = new OrderCreatedIntegrationEvent(
-                    order.Id!.Value,
-                    order.BuyerUserName!,
-                    order.Total ?? 0m,
-                    order.orderStatus.ToString(),
-                    order.PaymentIntentId,
-                    items.Select(item => new OrderCreatedItem(item.ProductId, item.productName, item.Price ?? 0m, item.Quantity)).ToArray());
-
-                await _integrationEventPublisher.PublishAsync(integrationEvent, "orders.created", cancellationToken);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Order {OrderId} was persisted but its integration event could not be published.", order.Id);
-            }
+            // Intent de pago tras persistir; si Stripe falla, el replay con la
+            // misma clave reanuda este paso sin duplicar pedido ni reserva.
+            await EnsurePaymentIntentAsync(order, buyerUserName, idempotencyKey, updateAmount: !isNewOrder, cancellationToken);
 
             var response = _mapper!.Map<OrderVm>(order);
             return response;

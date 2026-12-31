@@ -48,6 +48,14 @@ namespace Ecommerce.Api.Middlewares
                         statusCode = (int)HttpStatusCode.BadRequest;
                         break;
 
+                    case CheckoutConflictException checkoutConflictException:
+                        statusCode = (int)HttpStatusCode.Conflict;
+                        break;
+
+                    case InsufficientStockException insufficientStockException:
+                        statusCode = (int)HttpStatusCode.Conflict;
+                        break;
+
                     default:
                         statusCode = (int)HttpStatusCode.InternalServerError;
                         break;
